@@ -17,7 +17,7 @@
 # =============================================================================
 set -uo pipefail   # без -e: помилки обробляються явно (must/|| die)
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 MIN_HYPRLAND="0.55.0"   # з 0.55 Hyprland читає hyprland.lua, а Caelestia вже на Lua
 
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/manjaro-caelestia"
@@ -305,6 +305,7 @@ do_greetd() {
   for f in /usr/share/wayland-sessions/hyprland.desktop /usr/share/wayland-sessions/hyprland-uwsm.desktop; do
     [[ -f $f ]] && { cmd="$(awk -F= '/^Exec=/{print $2; exit}' "$f")"; break; }
   done
+  [[ -n $cmd ]] || cmd="Hyprland"
   [[ -f /etc/greetd/config.toml ]] && run sudo cp /etc/greetd/config.toml "/etc/greetd/config.toml.bak-$TS"
   if (( DRY_RUN )); then run "write /etc/greetd/config.toml (cmd: $cmd)"; else
     sudo tee /etc/greetd/config.toml >/dev/null <<EOF
@@ -316,8 +317,14 @@ command = "tuigreet --time --remember --remember-session --asterisks --cmd '$cmd
 user = "greeter"
 EOF
   fi
+  if [[ -n ${DM:-} && $DM != greetd ]]; then
+    info "Вимикаю попередній екран входу: $DM"
+    state_set PREV_DM "$DM"
+    run sudo systemctl disable "$DM.service"
+  fi
   run sudo systemctl enable greetd.service
   state_set ENABLED_GREETD 1
+  DM=greetd
 }
 
 do_caelestia() {
@@ -361,16 +368,173 @@ do_fish_shell() {
   run sudo chsh -s /usr/bin/fish "$USER"
 }
 
-verify_install() {
+verify_install() {  # 0 = Caelestia готова до роботи
   step "Перевірка"
-  (( DRY_RUN )) && { ok "dry-run — пропускаю"; return; }
-  local v; v="$(pacman -Q hyprland 2>/dev/null | awk '{print $2}')"
-  if hypr_version_ok "$v"; then ok "Hyprland $v"; else warn "Hyprland ${v:-не встановлено} — потрібно ≥ $MIN_HYPRLAND, Caelestia не запуститься."; fi
+  (( DRY_RUN )) && { ok "dry-run — пропускаю"; return 0; }
+  local good=1 v; v="$(pacman -Q hyprland 2>/dev/null | awk '{print $2}')"
+  if hypr_version_ok "$v"; then ok "Hyprland $v"; else warn "Hyprland ${v:-не встановлено} — потрібно ≥ $MIN_HYPRLAND, Caelestia не запуститься."; good=0; fi
   for p in caelestia-cli caelestia-shell; do
-    pkg_installed "$p" && ok "$p $(pacman -Q "$p" | awk '{print $2}')" || warn "$p не встановлено"
+    if pkg_installed "$p"; then ok "$p $(pacman -Q "$p" | awk '{print $2}')"; else warn "$p не встановлено"; good=0; fi
   done
-  [[ -f "$CONFIG_HOME/hypr/hyprland.lua" ]] && ok "Конфіг Hyprland на місці" || warn "Немає ~/.config/hypr/hyprland.lua"
-  if ls /usr/share/wayland-sessions/hypr*.desktop >/dev/null 2>&1; then ok "Сесія Hyprland з'явиться в меню входу"; fi
+  if [[ -f "$CONFIG_HOME/hypr/hyprland.lua" ]]; then ok "Конфіг Hyprland на місці"; else warn "Немає ~/.config/hypr/hyprland.lua"; good=0; fi
+  if ls /usr/share/wayland-sessions/hypr*.desktop >/dev/null 2>&1; then ok "Сесія Hyprland з'явиться в меню входу"
+  else warn "Немає файлу сесії Hyprland у /usr/share/wayland-sessions"; good=0; fi
+  (( good ))
+}
+
+# --------------------------------------------------------------------------- #
+#  Повний перехід: видалення старого DE
+# --------------------------------------------------------------------------- #
+# Ніколи не видаляти — їх використовує Caelestia або вони потрібні системі
+KEEP_PKGS=(
+  thunar thunar-volman thunar-archive-plugin tumbler gvfs gvfs-mtp
+  gnome-keyring polkit-gnome networkmanager network-manager-applet
+  xdg-desktop-portal xdg-desktop-portal-gtk xdg-desktop-portal-hyprland xdg-user-dirs xdg-utils
+  pipewire pipewire-pulse pipewire-alsa pipewire-jack pipewire-audio wireplumber
+  bluez bluez-utils foot fish firefox greetd greetd-tuigreet
+  qt6-base qt6-wayland qt6-declarative qt6-svg kvantum papirus-icon-theme adw-gtk-theme
+  pamac-gtk pamac-gtk3 pamac-cli libpamac manjaro-system mhwd
+)
+
+DE_DMS=(sddm lightdm gdm lxdm)
+
+# stdout: "пакет залежні1 залежні2 …" для кожного з аргументів
+required_by_map() {
+  LC_ALL=C pacman -Qi "$@" 2>/dev/null | awk '
+    /^Name +:/        { name=$3 }
+    /^Required By +:/ { inreq=1; sub(/^Required By +: */, ""); line=$0; next }
+    inreq && /^[A-Z][A-Za-z ]+ +: / { inreq=0; print name, line; next }
+    inreq             { line=line " " $0 }'
+}
+
+# stdin: кандидати → stdout: ті, що можна безпечно видалити
+# (пакет лишається, якщо від нього залежить будь-що поза списком видалення)
+filter_removable() {
+  local -A cand=()
+  local p name reqs r changed=1
+  while read -r p; do [[ -n $p ]] && cand[$p]=1; done
+  for p in "${KEEP_PKGS[@]}"; do unset "cand[$p]"; done
+  while (( changed && ${#cand[@]} )); do
+    changed=0
+    while read -r name reqs; do
+      [[ -n ${cand[$name]:-} ]] || continue
+      for r in $reqs; do
+        [[ $r == None ]] && continue
+        if [[ -z ${cand[$r]:-} ]]; then unset "cand[$name]"; changed=1; break; fi
+      done
+    done < <(required_by_map "${!cand[@]}")
+  done
+  (( ${#cand[@]} )) && printf '%s\n' "${!cand[@]}" | sort
+  return 0
+}
+
+# $1 = 1, якщо видаляти й програми DE (Dolphin, Konsole…). stdout: кандидати
+de_candidates() {
+  local with_apps="$1" groups=() extra=() g p
+  if pkg_installed plasma-workspace; then
+    DE_KIND="KDE Plasma"
+    groups=(plasma)
+    extra=(plasma-meta plasma-desktop plasma-workspace plasma-x11-session kwin sddm sddm-kcm
+           sddm-breath-theme manjaro-kde-settings manjaro-settings-manager-kcm
+           manjaro-settings-manager-knotifier breath-wallpapers kde-gtk-config plasma-browser-integration)
+    if (( with_apps )); then
+      groups+=(kde-applications kde-system kde-utilities kde-graphics kde-multimedia kde-network kde-office)
+      extra+=(kde-applications-meta dolphin konsole kate kwrite okular gwenview spectacle ark yakuake
+              kwalletmanager kcalc filelight partitionmanager kinfocenter discover)
+    fi
+  elif pkg_installed xfce4-session; then
+    DE_KIND="Xfce"
+    groups=(xfce4)
+    extra=(manjaro-xfce-settings lightdm lightdm-gtk-greeter lightdm-gtk-greeter-settings
+           light-locker xfce4-panel-profiles)
+    (( with_apps )) && groups+=(xfce4-goodies)
+  elif pkg_installed gnome-shell; then
+    DE_KIND="GNOME"
+    groups=(gnome)
+    extra=(gnome-shell gnome-session gdm manjaro-gnome-settings gnome-shell-extensions)
+    (( with_apps )) && groups+=(gnome-extra)
+  else
+    DE_KIND=""; return 0
+  fi
+  {
+    for g in "${groups[@]}"; do pacman -Qqg "$g" 2>/dev/null; done
+    for p in "${extra[@]}"; do pkg_installed "$p" && echo "$p"; done
+  } | sort -u
+}
+
+do_purge_de() {
+  step "Повний перехід: видалення старого DE"
+  if ! verify_install; then
+    die "Caelestia/Hyprland ще не готові — старе DE не видаляю, щоб не лишитися без графіки.
+Спершу виправте встановлення (./install.sh doctor)."
+  fi
+  case "${XDG_CURRENT_DESKTOP:-}" in
+    *Hyprland*) ;;
+    *) warn "Ви зараз НЕ в Hyprland. Найбезпечніше — спершу зайти в сесію Hyprland, переконатися, що все працює, і вже потім виконати: ./install.sh purge-de" ;;
+  esac
+
+  local with_apps=0
+  ui_yesno "Видалити також програми старого DE?
+(для KDE: Dolphin, Konsole, Kate, Okular, Gwenview, Spectacle, Ark…)
+
+Ні — лишиться лише робочий стіл, програми залишаться." no && with_apps=1
+
+  local cands list=() tmp
+  tmp="$(mktemp)"
+  de_candidates "$with_apps" >"$tmp"   # не в $(…), щоб DE_KIND лишився в цьому процесі
+  cands="$(<"$tmp")"; rm -f "$tmp"
+  if [[ -z $DE_KIND ]]; then ok "KDE / Xfce / GNOME не знайдено — нічого видаляти"; return 0; fi
+  info "Аналізую залежності ($DE_KIND)…"
+  mapfile -t list < <(filter_removable <<<"$cands")
+  if (( ${#list[@]} == 0 )); then ok "Немає пакетів $DE_KIND, які можна безпечно видалити"; return 0; fi
+
+  local listfile="$STATE_DIR/removed-de-$TS.txt"
+  printf '%s\n' "${list[@]}" >"$listfile"
+
+  local preview; preview="$(printf '%s  ' "${list[@]:0:60}")"
+  (( ${#list[@]} > 60 )) && preview+="… (+$(( ${#list[@]} - 60 )))"
+  ui_msg "Буде видалено $DE_KIND: ${#list[@]} пакетів.
+Повний список: $listfile
+
+$preview
+
+Пакети, від яких залежить Caelestia чи інші програми, автоматично залишено.
+Ваші файли й налаштування в домашній теці НЕ видаляються."
+
+  ui_yesno "Точно видалити $DE_KIND (${#list[@]} пакетів)?
+
+Повернути можна: ./install.sh rollback (перевстановить ці пакети)." no || { info "Скасовано"; return 0; }
+
+  # Якщо видаляється поточний екран входу — спершу ставимо greetd
+  local dm_pkg
+  for dm_pkg in "${DE_DMS[@]}"; do
+    if [[ $DM == "$dm_pkg" ]] && grep -qx "$dm_pkg" "$listfile"; then
+      info "Екран входу $DM буде видалено — замінюю на greetd"
+      do_greetd
+      break
+    fi
+  done
+
+  state_set REMOVED_DE_KIND "$DE_KIND"
+  state_set REMOVED_DE_LIST "$listfile"
+
+  info "Pacman покаже список і спитає підтвердження."
+  run sudo pacman -Rns "${list[@]}" || die "pacman не зміг видалити пакети (нічого не змінено). Список: $listfile"
+
+  local orph=()
+  mapfile -t orph < <(pacman -Qdtq 2>/dev/null)
+  if (( ${#orph[@]} )) && ui_yesno "Знайдено ${#orph[@]} осиротілих пакетів (більше ніхто не використовує). Видалити?" yes; then
+    # залежності повернуться самі при rollback, тому в список не пишемо
+    run sudo pacman -Rns "${orph[@]}" || warn "Не вдалося видалити осиротілі пакети — можна пізніше: sudo pacman -Rns \$(pacman -Qdtq)"
+  fi
+  ok "$DE_KIND видалено. Тепер ваша система — Hyprland + Caelestia."
+}
+
+cmd_purge_de() {
+  preflight
+  detect
+  do_purge_de
+  ui_msg "Готово. Перезавантажтесь — після цього відкриється екран входу ${DM:-greetd} з Hyprland."
 }
 
 cmd_install() {
@@ -378,7 +542,8 @@ cmd_install() {
   detect
 
   ui_msg "Вітаю! Скрипт поставить Hyprland + Caelestia поруч із вашим поточним DE.
-Ваше поточне середовище ($DE) НЕ видаляється — у меню входу можна буде обирати між ними.
+За замовчуванням поточне середовище ($DE) НЕ видаляється — у меню входу можна обирати між ними.
+Повний перехід (видалення KDE/Xfce/GNOME) — окрема опція в меню або пізніше: ./install.sh purge-de
 
 $(summary_text)"
 
@@ -396,6 +561,9 @@ $(summary_text)"
   opts+=(kblayout "Розкладки клавіатури (напр. us,ua) у Hyprland" ON)
   opts+=(wallpapers "Скопіювати шпалери Manjaro в ~/Pictures/Wallpapers" ON)
   opts+=(fish "Зробити fish оболонкою за замовчуванням" OFF)
+  if pkg_installed plasma-workspace || pkg_installed xfce4-session || pkg_installed gnome-shell; then
+    opts+=(purge "ПОВНИЙ ПЕРЕХІД: видалити KDE/Xfce/GNOME після встановлення" OFF)
+  fi
 
   local chosen
   chosen=" $(ui_checklist "Що зробити? (Пробіл — позначити, Enter — далі)" "${opts[@]}") " || exit 0
@@ -438,7 +606,11 @@ hl.config({ input = { kb_layout = \"$layouts\", kb_options = \"$opts_kb\" } })
   sel greetd && do_greetd
   sel wallpapers && do_wallpapers
   sel fish && do_fish_shell
-  verify_install
+  if sel purge; then
+    do_purge_de   # сам перевіряє verify_install і зупиняється, якщо щось не так
+  else
+    verify_install || warn "Є проблеми — запустіть ./install.sh doctor"
+  fi
 
   ui_msg "Готово! 🎉
 
@@ -543,6 +715,14 @@ $backup
   done
   if [[ -f "$backup/configs.tar.gz" ]]; then must tar -xzf "$backup/configs.tar.gz" -C "$HOME"; ok "Конфіги відновлено"; fi
 
+  local rm_list rm_kind
+  rm_list="$(state_get REMOVED_DE_LIST)"; rm_kind="$(state_get REMOVED_DE_KIND)"
+  if [[ -n $rm_list && -f $rm_list ]] && ui_yesno "Повернути $rm_kind? (перевстановити $(wc -l <"$rm_list") пакетів)" yes; then
+    local pk=(); mapfile -t pk <"$rm_list"
+    run sudo pacman -S --needed "${pk[@]}" || warn "Частину пакетів не вдалося встановити (могли зникнути з репозиторіїв). Список: $rm_list"
+    state_set REMOVED_DE_LIST ""
+  fi
+
   if [[ "$(state_get ENABLED_GREETD)" == 1 ]]; then
     local prev; prev="$(state_get PREV_DM)"
     if ui_yesno "Вимкнути greetd${prev:+ і повернути $prev}?" yes; then
@@ -581,6 +761,7 @@ Manjaro-caelestia — перехід з Manjaro на Hyprland + Caelestia shell
   update     оновити систему й dotfiles Caelestia
   fix        перезібрати quickshell/caelestia-shell після оновлення Qt
   doctor     діагностика
+  purge-de   повний перехід: видалити KDE/Xfce/GNOME (після перевірки Hyprland)
   rollback   повернути попередні конфіги / DE
 
 Прапорці:
@@ -597,6 +778,7 @@ main() {
   while (( $# )); do
     case "$1" in
       install|update|fix|doctor|rollback) cmd="$1" ;;
+      purge-de|purge-kde) cmd=purge_de ;;
       --text) USE_TUI=0 ;;
       --dry-run) DRY_RUN=1 ;;
       -v|--version) echo "manjaro-caelestia $VERSION"; exit 0 ;;

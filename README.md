@@ -39,6 +39,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/BizarreMetoTeam/Manjaro-cael
 | Розкладки | завжди | напр. `us,ua`, перемикання Super+Space (або на ваш вибір) |
 | Шпалери | завжди | копіює шпалери Manjaro в `~/Pictures/Wallpapers` |
 | fish | вимкнено | робить fish оболонкою за замовчуванням |
+| **Повний перехід** | якщо стоїть KDE / Xfce / GNOME | вимкнено; після успішної перевірки видаляє старе DE (див. нижче) |
 
 4. Повне оновлення системи → AUR-помічник (`paru`/`yay`) → `caelestia-cli` →
    офіційний інсталятор **`caelestia install`** (у ньому можна обрати компоненти).
@@ -54,6 +55,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/BizarreMetoTeam/Manjaro-cael
 ./install.sh update     # оновити систему + dotfiles (caelestia update) і перевірити, що shell живий
 ./install.sh fix        # перезібрати quickshell / caelestia-shell після оновлення Qt
 ./install.sh doctor     # діагностика: версії, сесії, NVIDIA, зламані бібліотеки
+./install.sh purge-de   # повний перехід: видалити KDE / Xfce / GNOME
 ./install.sh rollback   # повернути конфіги, greetd → старий DM, оболонку, гілку
 ```
 
@@ -86,6 +88,28 @@ bash <(curl -fsSL https://raw.githubusercontent.com/BizarreMetoTeam/Manjaro-cael
 Шпалери: введіть `>wallpaper` у лаунчері. Аватар: `~/.face`.
 Повний список клавіш — у [README Caelestia](https://github.com/caelestia-dots/caelestia#default-keybinds).
 
+## Повний перехід (видалення KDE)
+
+Рекомендований порядок: спершу встановити Caelestia **поруч** із KDE, зайти в сесію Hyprland,
+переконатися, що все працює, і вже тоді:
+
+```sh
+./install.sh purge-de
+```
+
+Що відбувається:
+
+- спочатку перевіряється, що Hyprland ≥ 0.55, Caelestia і сесія Hyprland на місці — інакше нічого не видаляється;
+- визначається DE (KDE Plasma, Xfce або GNOME) і складається список його пакетів;
+  окремо питає, чи видаляти програми (Dolphin, Konsole, Kate, Okular…);
+- **пакети, від яких залежить щось поза списком** (Caelestia, ваші програми, NetworkManager, PipeWire, Thunar…), автоматично лишаються;
+- якщо видаляється екран входу (SDDM / LightDM / GDM), спершу ставиться greetd з Hyprland;
+- показується повний список і просить підтвердження двічі (скрипт і pacman), потім — прибирання осиротілих пакетів;
+- файли й налаштування в домашній теці не чіпаються.
+
+Список видалених пакетів зберігається в `~/.local/state/manjaro-caelestia/`, і `./install.sh rollback`
+може перевстановити DE та повернути старий екран входу.
+
 ## Відкат
 
 ```sh
@@ -93,7 +117,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/BizarreMetoTeam/Manjaro-cael
 ```
 
 Поточні конфіги переносяться (не видаляються) в `~/.cache/manjaro-caelestia-removed-<дата>`,
-відновлюється резервна копія, за бажанням — видаляються пакети Caelestia, вимикається greetd
+відновлюється резервна копія, за бажанням — перевстановлюється видалене KDE/Xfce/GNOME,
+видаляються пакети Caelestia, вимикається greetd (з поверненням SDDM тощо)
 та повертається попередня гілка Manjaro.
 
 ## Подяки
